@@ -19,11 +19,27 @@ String api_key = secret_api_key;
 #define CUSTOM_SDA 17
 #define CUSTOM_SCL 16
 
-#define TRIGGER_PIN 21
+#define TRIGGER_PIN 23
+
+#define ENCODER_A  25 //right pin
+#define ENCODER_B  26 //left pin 
+#define BUTTON_PIN 27
+
+#define LED_RED 18 
+#define LED_YELLOW 19
+#define LED_GREEN 21
+
+// deep sleep
+#define INACTIVITY_TIMEOUT_MS 30000 
+unsigned long lastActivityTime = 0;
+
 
 // Create web server on port 80
 WebServer server(80);
 Preferences preferences;
+
+//display
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 
 String ssid = "";
 String password = "";
@@ -31,14 +47,37 @@ String stop_id = "";
 bool isAPMode = false; 
 unsigned long lastMTAUpdate = 0;
 
-// Function to handle the Wi-Fi connection routine
+struct BusInfo {
+  String route;
+  int minutesAway;
+  String presentableDistance;
+};
+
+BusInfo busList[10];       // Array to store up to 10 buses
+int totalBuses = 0;        // How many buses are currently in the array
+int displayIndex = 0;      // Which bus we are currently looking at
+bool needsScreenUpdate = true; 
+int lastStateA;            // For tracking encoder rotation
+
+void goToDeepSleep() {
+  Serial.println("5 minutes of inactivity. Entering Deep Sleep...");
+  digitalWrite(LED_RED, LOW);
+  digitalWrite(LED_YELLOW, LOW);
+  digitalWrite(LED_GREEN, LOW);
+  display.clearDisplay();
+  display.display();
+  display.ssd1306_command(SSD1306_DISPLAYOFF);
+  esp_sleep_enable_ext0_wakeup((gpio_num_t)BUTTON_PIN, 0); 
+  esp_deep_sleep_start();
+}
+
+// Connect to Wifi
 void connectToSavedWiFi() {
   isAPMode = false;
   Serial.print("Connecting to saved Wi-Fi: ");
   Serial.println(ssid);
-  
   WiFi.begin(ssid.c_str(), password.c_str());
-  
+
   // Wait up to 10 seconds for connection
   int attempts = 0;
   while (WiFi.status() != WL_CONNECTED && attempts < 20) {
@@ -57,11 +96,11 @@ void connectToSavedWiFi() {
   }
 }
 
-// Function to start ESP32 as a Hotspot (AP Mode)
+// Function to start ESP32 as a Hotspot 
 void startAPMode() {
   isAPMode = true;
-  
-  // Start broadcasting the network configuration hotspot
+
+  // Start broadcasting the hotspot
   WiFi.softAP("ESP32_Config_AP"); 
   Serial.println("Access Point Started.");
   Serial.print("Connect your phone to 'ESP32_Config_AP' and go to: ");
@@ -101,7 +140,7 @@ void handleSave() {
     server.send(200, "text/html", "<html><body><h3>Credentials Saved! Restarting ESP32...</h3></body></html>");
     delay(2000);
     
-    // Restart the ESP32 to boot up cleanly into the new network
+    // Restart the ESP32
     ESP.restart();
   } else {
     server.send(400, "text/plain", "Bad Request: Missing SSID or Password");
@@ -110,30 +149,71 @@ void handleSave() {
 
 time_t parseISO8601(String isoStr) {
   int y, m, d, hr, min, sec;
-  // Read the first 6 numerical components, ignoring fractions and timezone offsets
   if (sscanf(isoStr.c_str(), "%d-%d-%dT%d:%d:%d", &y, &m, &d, &hr, &min, &sec) == 6) {
     struct tm t;
-    t.tm_year = y - 1900; // Years since 1900
-    t.tm_mon = m - 1;     // Months since January (0-11)
+    t.tm_year = y - 1900;
+    t.tm_mon = m - 1;     
     t.tm_mday = d;
     t.tm_hour = hr;
     t.tm_min = min;
     t.tm_sec = sec;
-    t.tm_isdst = -1;      // Determine DST automatically
-    return mktime(&t);    // Converts to time_t epoch seconds
+    t.tm_isdst = -1;      
+    return mktime(&t);    
   }
   return 0;
 }
 
-Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+void ledUpdate(int arrivalTime) {
+  if (totalBuses == 0 || arrivalTime < 0) {
+    digitalWrite(LED_RED, LOW);
+    digitalWrite(LED_YELLOW, LOW);
+    digitalWrite(LED_GREEN, LOW);
+    return;
+  }
+
+  if (arrivalTime  < 15) {
+    digitalWrite(LED_RED, HIGH);
+    digitalWrite(LED_YELLOW, LOW);
+    digitalWrite(LED_GREEN, LOW);
+  }
+  else if (arrivalTime >= 15 && arrivalTime <= 20) {
+    digitalWrite(LED_RED, LOW);
+    digitalWrite(LED_YELLOW, HIGH);
+    digitalWrite(LED_GREEN, LOW);    
+  }
+  else {
+    digitalWrite(LED_RED, LOW);
+    digitalWrite(LED_YELLOW, LOW);
+    digitalWrite(LED_GREEN, HIGH);    
+  }
+}
+
+
 
 void setup() {
   
   //connection to wifi
   Serial.begin(115200);
+
+  lastActivityTime = millis();
+
+  //button for wifi
   pinMode(TRIGGER_PIN, INPUT_PULLUP);
 
-  // Open Flash Memory slot named "wifi-gate" in read/write mode
+  //Rotary Encoder
+  pinMode(ENCODER_A, INPUT_PULLUP);
+  pinMode(ENCODER_B, INPUT_PULLUP);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  lastStateA = digitalRead(ENCODER_A);
+
+  //LED
+  pinMode(LED_RED, OUTPUT);
+  pinMode(LED_YELLOW, OUTPUT);
+  pinMode(LED_GREEN, OUTPUT);
+  digitalWrite(LED_RED, LOW);
+  digitalWrite(LED_YELLOW, LOW);
+  digitalWrite(LED_GREEN, LOW);
+
   preferences.begin("wifi-gate", false);
   
   // Read saved Wi-Fi credentials
@@ -143,62 +223,100 @@ void setup() {
 
   Serial.println("\n--- ESP32 Wi-Fi Manager ---");
   
-  // 1. Check if the physical button/pin is being held LOW on boot
+  // Check if the physical button/pin is being held LOW on boot
   if (digitalRead(TRIGGER_PIN) == LOW) {
     Serial.println("Trigger pin detected LOW on boot! Entering Configuration Mode...");
     startAPMode();
   } 
-  // 2. If no button pressed, try connecting to saved Wi-Fi
   else if (ssid != "") {
     connectToSavedWiFi();
   } 
-  // 3. If no credentials exist at all
   else {
     Serial.println("No Wi-Fi credentials found. Starting Configuration Mode...");
     startAPMode();
   }
 
-  // Start I2C and the display
+  // Start the display
   Wire.begin(CUSTOM_SDA, CUSTOM_SCL);
   if(!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) { 
     for(;;);
   }
+  display.ssd1306_command(SSD1306_DISPLAYON);
   display.clearDisplay();
+  display.setTextColor(WHITE);
+  display.setTextSize(1);
+  display.setCursor(0,0);
+  display.println("Connecting...");
   display.display();
 
 }
 
 void loop() {
-  // Always handle web server requests smoothly without delays blocking it
   server.handleClient();
 
-  // CONSTANTLY CHECK THE BUTTON DURING RUNTIME
+  // Wi-Fi Reset Button (TRIGGER_PIN)
   if (digitalRead(TRIGGER_PIN) == LOW) {
-
     display.clearDisplay();
-    display.println("Connect to 'ESP32_Config_AP' and go to: 192.168.4.1");
+    display.setCursor(0,0);
+    display.println("AP Mode: 192.168.4.1");
     display.display();
-
-    Serial.println("\n[Button Pressed!] Resetting Wi-Fi and opening Access Point...");
-    
-    // Drop the current Wi-Fi connection and clear the internal radio states
     WiFi.disconnect(true, true); 
     delay(500); 
-    
-    // Launch the configuration portal
     startAPMode();
-    
-    // Simple debounce delay
     delay(1000); 
   }
 
-  // Non-blocking timer condition: checking if 30 seconds have passed AND we are connected
-  if (!isAPMode && WiFi.status() == WL_CONNECTED && (millis() - lastMTAUpdate >= 30000 || lastMTAUpdate == 0)) {
-    lastMTAUpdate = millis(); // Mark current timestamp
+  // Rotary Encoder Rotation
+  static int rawPulseCount = 0; // Tracks every micro-change
+  int currentStateA = digitalRead(ENCODER_A);
+  
+  if (currentStateA != lastStateA) {
+    lastActivityTime = millis();
+    if (digitalRead(ENCODER_B) != currentStateA) {
+      rawPulseCount++; 
+    } else {
+      rawPulseCount--; 
+    }
+    
+    // sensitivity
+    int newDisplayIndex = rawPulseCount / 2; 
+
+    if (newDisplayIndex != displayIndex) {
+      displayIndex = newDisplayIndex;
+      
+      // Clamp the index so we don't scroll past available buses
+      if (displayIndex < 0) {
+        displayIndex = 0;
+        rawPulseCount = 0; 
+      }
+      if (totalBuses > 0 && displayIndex >= totalBuses) {
+        displayIndex = totalBuses - 1;
+        rawPulseCount = (totalBuses - 1) * 2; // Keep raw count in sync
+      }
+      
+      needsScreenUpdate = true;
+    }
+  }
+  lastStateA = currentStateA;
+
+  // 3. Encoder Button Press (Force Refresh)
+  if (digitalRead(BUTTON_PIN) == LOW) {
+    lastActivityTime = millis();
+    display.clearDisplay();
+    display.setCursor(0,0);
+    display.println("Manual Refresh...");
+    display.display();
+    
+    lastMTAUpdate = 0; // Triggers API call on next loop
+    delay(300); // Simple debounce so it doesn't trigger 100 times
+  }
+
+  // API Logic
+  if (!isAPMode && WiFi.status() == WL_CONNECTED && (millis() - lastMTAUpdate >= 30000 || lastMTAUpdate == 0 )) {
+    lastMTAUpdate = millis(); 
     
     WiFiClientSecure *client = new WiFiClientSecure;
     client->setInsecure(); 
-    
     HTTPClient http;
     String url = "https://bustime.mta.info/api/siri/stop-monitoring.json?key=" + api_key + "&MonitoringRef=" + stop_id + "&version=2";
     
@@ -207,7 +325,6 @@ void loop() {
 
     if (httpCode == 200) { 
       String payload = http.getString();
-      
       JsonDocument doc;
       DeserializationError error = deserializeJson(doc, payload, DeserializationOption::NestingLimit(20));
       
@@ -217,47 +334,82 @@ void loop() {
 
         JsonArray visits = doc["Siri"]["ServiceDelivery"]["StopMonitoringDelivery"][0]["MonitoredStopVisit"];
         
-        Serial.println("\n--- Earliest Bus I can Catch ---");
+        totalBuses = 0; // Reset count for the new data
 
         for (JsonObject visit : visits) {
+          if (totalBuses >= 10) break; // Hard limit to 10 buses
+
           JsonObject journey = visit["MonitoredVehicleJourney"];
           String progress = journey["ProgressStatus"] | "";
-          
-          if (progress.indexOf("layover") >= 0 || progress.indexOf("prevTrip") >= 0) {
-            continue; 
-          }
+          if (progress.indexOf("layover") >= 0 || progress.indexOf("prevTrip") >= 0) continue;
           
           String expectedTimeStr = journey["MonitoredCall"]["ExpectedArrivalTime"] | "";
           if (expectedTimeStr == "") continue;
           
           time_t busEpoch = parseISO8601(expectedTimeStr);
-          long differenceSeconds = busEpoch - serverEpoch;
-          int minutesAway = differenceSeconds / 60;
-          
-          String arrivalDisplay = String(minutesAway) + " min";
+          int minutesAway = (busEpoch - serverEpoch) / 60;
           String route = journey["PublishedLineName"][0] | journey["PublishedLineName"] | "Unknown";
-          String dest = journey["DestinationName"][0] | journey["DestinationName"] | "Unknown";
+          
+          // Extract the Presentable Distance field
+          String distance = journey["MonitoredCall"]["Extensions"]["Distances"]["PresentableDistance"] | "";
 
-          if (minutesAway >= 15) {
-            Serial.println("Route: " + route);
-            Serial.println("Destination: " + dest);
-            Serial.println("Arrival: " + arrivalDisplay);
-            Serial.println("------------------------------");
-            
-            display.clearDisplay();
-            display.setTextSize(1);      
-            display.setTextColor(WHITE); 
-            display.setCursor(0, 0);   
-            
-            display.println("Earliest Bus:");
-            display.println(route + " " + arrivalDisplay);
-            display.display();  
-            break;
-          }
+          // Save to array
+          busList[totalBuses].route = route;
+          busList[totalBuses].minutesAway = minutesAway;
+          busList[totalBuses].presentableDistance = distance;
+          totalBuses++;
         }
+
+        // Failsafe: If buses disappeared during refresh, snap index back to a valid range
+        if (displayIndex >= totalBuses && totalBuses > 0) {
+          displayIndex = totalBuses - 1; 
+        } else if (totalBuses == 0) {
+          displayIndex = 0;
+        }
+
+        needsScreenUpdate = true;
       }
     }
     http.end(); 
     delete client;
+  }
+
+  // Screen Update Logic 
+  if (needsScreenUpdate) {
+    display.clearDisplay();
+    display.setCursor(0, 0);
+
+    if (totalBuses == 0) {
+      display.println("No upcoming buses");
+      ledUpdate(-1);
+    } else {
+      // Header 
+      display.print("Bus ");
+      display.print(displayIndex + 1);
+      display.print(" of ");
+      display.println(totalBuses);
+      display.println("---------------------");
+
+      // Bus Info
+      display.print("Route: ");
+      display.println(busList[displayIndex].route);
+      
+      display.print("Arrives: ");
+      display.print(busList[displayIndex].minutesAway);
+      display.println(" min");
+      Serial.println(busList[displayIndex].minutesAway);
+
+      ledUpdate(busList[displayIndex].minutesAway);
+
+      if (busList[displayIndex].presentableDistance != "") {
+        display.println(busList[displayIndex].presentableDistance);
+      }
+    }
+    
+    display.display();
+    needsScreenUpdate = false; 
+  }
+  if (millis() - lastActivityTime >= INACTIVITY_TIMEOUT_MS) {
+    goToDeepSleep();
   }
 }
